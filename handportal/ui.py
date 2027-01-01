@@ -5,6 +5,7 @@ from imgui_bundle import ImVec2, ImVec4, imgui, imgui_toggle
 
 from .scene import LEFT_COLOR, RIGHT_COLOR
 from .settings import DISK_COLORS, FILLS, RESOLUTIONS, SHAPES
+from .virtualcam import DEVICE
 
 WIDTH = 336
 ACCENT = ImVec4(1.00, 0.69, 0.30, 1.0)
@@ -115,6 +116,16 @@ class Panel:
         self._camera(app)
 
         self._section()
+        was = s.virtual_camera
+        if self._toggle("Virtual camera", "virtual_camera"):
+            self._hint(f'Pick "{DEVICE}" as your camera in Discord, Zoom or OBS.')
+            self._toggle("Unmirror for others", "virtual_unmirror")
+        elif app.virtual.error:
+            self._hint(app.virtual.error, WARN)
+        if s.virtual_camera != was:
+            self.events.append("virtual")
+
+        self._section()
         if self._toggle("Show hand tracking", "show_tracking"):
             self._toggle("Hand labels", "show_labels")
         self._slider("Smoothing", "smoothing", 0, 1)
@@ -122,11 +133,13 @@ class Panel:
         self._section()
         if self._toggle("Black hole", "hole"):
             self._choices("hole_color", DISK_COLORS, 4)
+            self._hint("Close your hands to squeeze it, open them to let it go.")
             self._toggle("Follow hands", "hole_follow")
             self._slider("Size", "hole_size", 0.4, 2.5)
             self._slider("Spin", "hole_spin", -3, 3)
             self._slider("Tilt", "hole_tilt", 2, 85)
             self._slider("Brightness", "hole_brightness", 0.1, 2)
+            self._slider("Bend room", "hole_warp", 0, 1)
 
         self._section()
         if self._toggle("Portal", "portal"):
@@ -141,12 +154,19 @@ class Panel:
         self._section()
         self._toggle("Lightning", "lightning")
         self._toggle("Sparks", "sparks")
+        self._toggle("Palm circles", "circles")
+        if self._toggle("Light painting", "painting"):
+            self._hint("Pinch to draw.")
+            imgui.same_line()
+            if imgui.small_button("Clear (C)"):
+                self.events.append("clear")
         self._slider("Bloom", "bloom", 0, 1)
+        self._slider("Room light", "room_light", 0.1, 1.9)
         self._toggle("Gesture control", "gestures")
         if s.gestures:
-            imgui.push_text_wrap_pos(0)
-            imgui.text_colored(DIM, "Hold a fist to toggle the black hole. Hold a peace sign for the next portal effect.")
-            imgui.pop_text_wrap_pos()
+            self._hint("Hold a peace sign for the next portal effect, or rock horns for the black hole.")
+        if imgui.button("Shuffle the look (X)", ImVec2(-1, 0)):
+            self.events.append("shuffle")
 
         self._section()
         half = ImVec2((imgui.get_content_region_avail().x - imgui.get_style().item_spacing.x) / 2, 0)
@@ -163,8 +183,13 @@ class Panel:
         elif imgui.button("Record (R)###record", half):
             self.events.append("record")
         imgui.spacing()
-        imgui.text_colored(DIM, "H hide panel   F11 full screen\nB black hole   T tracking   1-9 effects")
+        imgui.text_colored(DIM, "H hide panel   F11 full screen\nB black hole   T tracking   1-9 effects\nV virtual camera")
         imgui.end()
+
+    def _hint(self, text, color=DIM):
+        imgui.push_text_wrap_pos(0)
+        imgui.text_colored(color, text)
+        imgui.pop_text_wrap_pos()
 
     def _section(self):
         imgui.spacing()

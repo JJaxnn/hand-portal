@@ -7,8 +7,8 @@ import numpy as np
 SHADERS = Path(__file__).parent / "shaders"
 HISTORY = (480, 270, 48)
 DISK_PALETTES = [
-    ((1.00, 0.78, 0.48), (0.95, 0.30, 0.06)),
-    ((0.75, 0.92, 1.00), (0.12, 0.38, 0.95)),
+    ((1.00, 0.74, 0.38), (1.00, 0.27, 0.04)),
+    ((0.62, 0.86, 1.00), (0.08, 0.32, 1.00)),
     ((1.00, 0.72, 0.98), (0.48, 0.12, 0.90)),
     ((0.92, 1.00, 0.62), (0.12, 0.75, 0.28)),
 ]
@@ -21,7 +21,10 @@ class Renderer:
         self.size = None
         self.programs = {
             name: self._program("fullscreen", name)
-            for name in ("video", "portal", "blackhole", "bright", "blur", "composite", "present")
+            for name in (
+                "video", "portal", "circle", "blackhole", "flare",
+                "bright", "blur", "composite", "present", "canvas",
+            )
         }
         self.quads = {k: ctx.vertex_array(p, []) for k, p in self.programs.items()}
         self.lines = self._program("lines", "lines")
@@ -35,7 +38,10 @@ class Renderer:
         self.history_head = 0
         self.history_len = 0
 
-        self.hole_steps = 96
+        self.canvas = None
+        self.canvas_reads = []
+        self.canvas_ready = False
+        self.hole_steps = 128
         self.gpu_ms = 0.0
         self._queries = [ctx.query(time=True) for _ in range(3)]
         self._tick = 0
@@ -117,7 +123,7 @@ class Renderer:
         target.use()
         self.line_vao.render(moderngl.TRIANGLE_STRIP, vertices=4, instances=len(rows))
 
-    def render(self, settings, portal, hole, glow_lines, overlay, time):
+    def render(self, settings, portal, hole, circles, glow_lines, overlay, time):
         ctx = self.ctx
         query = self._queries[self._tick % 3]
         if self._tick >= 3:
@@ -125,19 +131,22 @@ class Renderer:
             self.gpu_ms += (query.elapsed / 1e6 - self.gpu_ms) * 0.1
         self._tick += 1
         with query:
-            self._render(settings, portal, hole, glow_lines, overlay, time)
+            self._render(settings, portal, hole, circles, glow_lines, overlay, time)
         ctx.disable(moderngl.BLEND)
 
-    def _render(self, settings, portal, hole, glow_lines, overlay, time):
+    def _render(self, settings, portal, hole, circles, glow_lines, overlay, time):
         ctx = self.ctx
         ctx.disable(moderngl.BLEND)
         self.frame.use(0)
-        self._draw("video", self.scene, frame=0)
+        self._draw("video", self.scene, frame=0, light=settings.room_light)
 
         ctx.enable(moderngl.BLEND)
         ctx.blend_func = moderngl.ONE, moderngl.ONE_MINUS_SRC_ALPHA
         if portal.polygon is not None and portal.open > 0.01:
             self._draw_portal(settings, portal, time)
+        hot, cold = DISK_PALETTES[settings.hole_color]
+        for circle in circles:
+            self._draw_circle(circle, hot, cold, time)
         for rows in glow_lines:
             self._draw_lines(self.scene, rows, True)
         # before the black hole, so the skeleton bends together with the hand under it
@@ -148,6 +157,14 @@ class Renderer:
         if hole.visible:
             self._draw_hole(settings, hole)
             scene = self.lensed
+            ctx.enable(moderngl.BLEND)
+            self._draw(
+                "flare", self.lensed,
+                aspect=self.aspect, center=tuple(hole.pos), radius=hole.radius, roll=hole.roll,
+                glow=hole.glow * settings.hole_brightness, burst=hole.burst * settings.hole_brightness,
+                wave=-1.0 if hole.wave is None else hole.wave, hot=hot, cold=cold,
+            )  # fmt: skip
+            ctx.disable(moderngl.BLEND)
 
         source = scene.color_attachments[0]
         if settings.bloom > 0:
@@ -182,6 +199,20 @@ class Renderer:
         )  # fmt: skip
         self.scene.scissor = None
 
+    def _draw_circle(self, circle, hot, cold, time):
+        center, radius = circle["center"], circle["radius"]
+        if not self._scissor(self.scene, center - radius * 1.3, center + radius * 1.3):
+            return
+        # GLSL matrices are column major
+        inverse = np.linalg.inv(circle["plane"]).T.astype("f4")
+        self.programs["circle"]["to_palm"].write(inverse.tobytes())
+        self._draw(
+            "circle", self.scene,
+            aspect=self.aspect, center=tuple(center), radius=radius, opened=circle["open"],
+            time=time, hot=hot, cold=cold,
+        )  # fmt: skip
+        self.scene.scissor = None
+
     def _draw_hole(self, settings, hole):
         self.ctx.copy_framebuffer(self.lensed, self.scene)
         reach = hole.REACH * hole.radius
@@ -193,18 +224,19 @@ class Renderer:
             "blackhole", self.lensed,
             scene=0, aspect=self.aspect, center=tuple(hole.pos), radius=hole.radius,
             reach=hole.REACH, roll=hole.roll, tilt=np.radians(settings.hole_tilt),
-            phase=hole.phase, brightness=settings.hole_brightness, steps=self.hole_steps,
+            phase=hole.phase, brightness=settings.hole_brightness * (0.9 + hole.glow + 1.2 * hole.burst),
+            warp=settings.hole_warp, steps=self.hole_steps,
             hot=hot, cold=cold,
         )  # fmt: skip
         self.lensed.scissor = None
 
-    def balance(self, budget_ms=11.0):
+    def balance(self, budget_ms=9.0):
         """Trade black hole precision for frame rate on slower GPUs."""
         if self._tick % 20:
             return
-        if self.gpu_ms > budget_ms and self.hole_steps > 48:
+        if self.gpu_ms > budget_ms and self.hole_steps > 64:
             self.hole_steps -= 8
-        elif self.gpu_ms < budget_ms * 0.5 and self.hole_steps < 128:
+        elif self.gpu_ms < budget_ms * 0.5 and self.hole_steps < 160:
             self.hole_steps += 8
 
     def present(self, screen, viewport):
@@ -213,6 +245,25 @@ class Renderer:
         self.output.color_attachments[0].use(0)
         self.programs["present"]["image"] = 0
         self.quads["present"].render(moderngl.TRIANGLES, vertices=3)
+
+    def read_canvas(self, size, flip):
+        """RGB frame for the virtual camera, one call late so the GPU never waits."""
+        if self.canvas is None or self.canvas.size != size:
+            self.canvas = self._target(size, "f1")
+            self.canvas_reads = [self.ctx.buffer(reserve=size[0] * size[1] * 3) for _ in range(2)]
+            self.canvas_ready = False
+        self.ctx.disable(moderngl.BLEND)
+        self.output.color_attachments[0].use(0)
+        self._draw(
+            "canvas", self.canvas,
+            image=0, image_aspect=self.aspect, canvas_aspect=size[0] / size[1], flip=flip,
+        )  # fmt: skip
+        self.canvas.read_into(self.canvas_reads[0], components=3, alignment=1)
+        self.canvas_reads.reverse()
+        if not self.canvas_ready:
+            self.canvas_ready = True
+            return None
+        return np.frombuffer(self.canvas_reads[0].read(), "u1").reshape(size[1], size[0], 3)
 
     def read_output(self):
         w, h = self.size

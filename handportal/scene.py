@@ -83,46 +83,109 @@ class Portal:
 
 
 class BlackHole:
+    """Follows the hands. Closing them squeezes and freezes it, opening sets it off."""
+
     BASE = 0.045  # Schwarzschild radius at size 1
-    REACH = 11.0  # how far out the shader bends light, in radii
+    REACH = 11.0  # how far out the shader looks, in radii
+    HELD_SIZE = 0.2
+    CLOSE_TIME = 0.1  # ignore single frames where the fingers look curled
+    LOST_TIME = 1.5
 
     def __init__(self):
         self.pos = None
         self.radius = 0.0
+        self.velocity = 0.0
         self.roll = 0.0
         self.phase = 0.0
+        self.spin = 0.0
+        self.held = False
+        self.timer = 0.0
+        self.burst = 0.0
+        self.glow = 0.0
+        self.wave = None  # seconds since it was let go
+        self.released = False  # True for the one frame it goes off
 
     @property
     def visible(self):
         return self.pos is not None and self.radius > 0.002
 
+    def _grip(self, hands, dt):
+        self.released = False
+        if not hands:
+            # a fist is easy to lose track of, so don't let go right away
+            self.timer += dt
+            if self.held and self.timer > self.LOST_TIME:
+                self.held = False
+            return
+        limit = 0.35 if self.held else 0.65
+        closed = all(h.grip > limit for h in hands)
+        if closed == self.held:
+            self.timer = 0.0
+            return
+        self.timer += dt
+        if self.timer >= self.CLOSE_TIME:
+            self.timer = 0.0
+            self.held = closed
+            if not closed:
+                self.released = True
+                self.burst = 1.0
+                self.wave = 0.0
+
+    def _aim(self, hands, settings, aspect):
+        """Where the hands want it: position, scale and roll."""
+        centre = np.array([aspect / 2, 0.5])
+        if not settings.hole_follow:
+            return centre, 1.0, 0.0
+        if len(hands) >= 2:
+            a, b = sorted((h.palm for h in hands[:2]), key=lambda p: p[0])
+            span = b - a
+            scale = float(np.clip(np.linalg.norm(span) / 0.8, 0.4, 1.8))
+            return (a + b) / 2, scale, math.atan2(span[1], span[0])
+        if hands:
+            hand = hands[0]
+            up = (hand.points[9] - hand.points[0]) / hand.size
+            spread = np.linalg.norm(hand.points[TIPS] - hand.palm, axis=1).mean() / hand.size
+            scale = float(np.clip(spread, 0.35, 1.2))
+            return hand.palm + up * hand.size * 1.9, scale, math.atan2(up[0], -up[1])
+        return self.pos, 1.0, 0.0
+
     def update(self, hands, settings, aspect, dt):
         if self.pos is None:
             self.pos = np.array([aspect / 2, 0.5])
-        target, scale, roll = self.pos, 1.0, 0.0
-        if not settings.hole_follow:
-            target = np.array([aspect / 2, 0.5])
-        elif len(hands) >= 2:
-            a, b = sorted((h.palm for h in hands[:2]), key=lambda p: p[0])
-            span = b - a
-            target = (a + b) / 2
-            scale = float(np.clip(np.linalg.norm(span) / 0.8, 0.4, 1.8))
-            roll = math.atan2(span[1], span[0])
-        elif hands:
-            hand = hands[0]
-            up = (hand.points[9] - hand.points[0]) / hand.size
-            # opening the hand lets it grow, closing it squeezes it down
-            spread = np.linalg.norm(hand.points[TIPS] - hand.palm, axis=1).mean() / hand.size
-            target = hand.palm + up * hand.size * 1.9
-            scale = float(np.clip(spread, 0.35, 1.2))
-            roll = math.atan2(up[0], -up[1])
+        if settings.hole:
+            self._grip(hands, dt)
+        else:
+            self.held = self.released = False
+            self.burst = 0.0
+            self.wave = None
+
+        target, scale, roll = self._aim(hands, settings, aspect)
+        spin = settings.hole_spin * (1 + 3 * self.burst)
+        if self.held:
+            target, scale, roll, spin = self.pos, self.HELD_SIZE, self.roll, 0.0
         target = np.clip(target, [0.05, 0.05], [aspect - 0.05, 0.95])
 
         self.pos = approach(self.pos, target, 9, dt)
         self.roll = approach(self.roll, roll, 7, dt)
-        size = self.BASE * settings.hole_size * scale if settings.hole else 0.0
-        self.radius = approach(self.radius, size, 6, dt)
-        self.phase += dt * settings.hole_spin
+        self.spin = approach(self.spin, spin, 7, dt)
+        self.phase += dt * self.spin
+
+        # a spring, so letting go overshoots a bit before it settles
+        size = self.BASE * settings.hole_size * scale * (1 + 0.45 * self.burst)
+        size = size if settings.hole else 0.0
+        for _ in range(4):
+            step = dt / 4
+            self.velocity += ((size - self.radius) * 110 - self.velocity * 15) * step
+            self.radius = max(self.radius + self.velocity * step, 0.0)
+
+        # the further the hands are apart, the brighter it gets
+        wide = 0.0 if self.held else float(np.clip(scale - 0.8, 0, 1)) * 0.5
+        self.glow = approach(self.glow, 0.12 + wide, 5, dt)
+        self.burst *= math.exp(-1.9 * dt)
+        if self.wave is not None:
+            self.wave += dt
+            if self.wave > 1.4:
+                self.wave = None
 
 
 class Sparks:
@@ -146,6 +209,16 @@ class Sparks:
         self.color[idx] = color
         self.life[idx] = self.rng.uniform(0.5, 1.5, count)
 
+    def explode(self, origin, count=420):
+        self.emit(origin, np.zeros(2), (1.0, 0.72, 0.42), count)
+        idx = (self.next - count + np.arange(count)) % len(self.life)
+        angle = self.rng.uniform(0, 2 * math.pi, count)
+        speed = self.rng.uniform(0.7, 2.2, count)
+        direction = np.stack([np.cos(angle), np.sin(angle)], 1)
+        self.vel[idx] = direction * speed[:, None]
+        # start outside the radius where sparks get swallowed
+        self.pos[idx] += direction * 0.12
+
     def update(self, hands, active, hole, dt):
         if active and hands:
             self.debt += dt * 70
@@ -163,6 +236,9 @@ class Sparks:
             self.last_tips = tips_now
         else:
             self.last_tips = {}
+
+        if active and hole is not None and hole.released:
+            self.explode(hole.pos)
 
         alive = self.life > 0
         if not alive.any():
@@ -233,6 +309,77 @@ class Lightning:
         return np.concatenate([glow, core])
 
 
+class LightPainting:
+    """Pinch to draw in the air. Strokes fade on their own."""
+
+    LIFE = 7.0
+    ON, OFF = 0.20, 0.32
+
+    def __init__(self, capacity=3000):
+        self.rows = np.zeros((capacity, 9), "f4")
+        self.age = np.full(capacity, self.LIFE, "f4")
+        self.next = 0
+        self.pens = {}
+
+    def clear(self):
+        self.age[:] = self.LIFE
+        self.pens = {}
+
+    def update(self, hands, active, dt):
+        self.age += dt
+        pens = {}
+        for hand in hands if active else []:
+            last = self.pens.get(hand.label)
+            limit = self.ON if last is None else self.OFF
+            if hand.pinch > limit or hand.grip > 0.5:
+                continue
+            tip = (hand.points[THUMB] + hand.points[INDEX]) / 2
+            if last is not None and np.linalg.norm(tip - last) < 0.004:
+                tip = last
+            elif last is not None and np.linalg.norm(tip - last) < 0.35:
+                self.rows[self.next] = (*last, *tip, 0.004, *hand_color(hand), 1.0)
+                self.age[self.next] = 0.0
+                self.next = (self.next + 1) % len(self.rows)
+            pens[hand.label] = tip
+        self.pens = pens
+
+        alive = self.age < self.LIFE
+        if not alive.any():
+            return EMPTY
+        core = self.rows[alive]
+        core[:, 8] = np.clip((self.LIFE - self.age[alive]) / 2.0, 0, 1)
+        halo = core.copy()
+        halo[:, 4] = 0.018
+        halo[:, 8] *= 0.3
+        return np.concatenate([halo, core])
+
+
+class Circles:
+    """Spinning circles in front of open palms."""
+
+    def __init__(self):
+        self.slots = {}
+
+    def update(self, hands, active, dt):
+        seen = {h.label: h for h in hands} if active else {}
+        for label in set(self.slots) | set(seen):
+            slot = self.slots.setdefault(label, {"open": 0.0})
+            hand = seen.get(label)
+            wanted = 0.0
+            if hand is not None:
+                slot["center"] = hand.palm
+                slot["radius"] = hand.size * 1.55
+                slot["plane"] = hand.plane()
+                wanted = 1.0 - hand.grip
+            slot["open"] = approach(slot["open"], wanted, 8, dt)
+        self.slots = {k: v for k, v in self.slots.items() if v["open"] > 0.01 or k in seen}
+        # a palm seen edge-on would stretch to infinity
+        return [
+            s for s in self.slots.values()
+            if s["open"] > 0.01 and "plane" in s and abs(np.linalg.det(s["plane"])) > 0.15
+        ]  # fmt: skip
+
+
 class GestureTrigger:
     """Fires once when a gesture has been held long enough."""
 
@@ -244,7 +391,7 @@ class GestureTrigger:
 
     def update(self, hands, now):
         seen = {h.gesture for h in hands}
-        gesture = next((g for g in ("fist", "peace") if g in seen), "")
+        gesture = next((g for g in ("rock", "peace") if g in seen), "")
         if gesture != self.current:
             self.current, self.since, self.fired = gesture, now, False
         elif gesture and not self.fired and now - self.since >= self.hold:

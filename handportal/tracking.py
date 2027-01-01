@@ -54,6 +54,7 @@ class Hand:
     points: np.ndarray  # (21, 2), in frame heights, y down
     label: str
     score: float
+    world: np.ndarray = None  # (21, 3), metres
     seen: float = 0.0
     filter: OneEuro = field(default=None, repr=False)
 
@@ -66,10 +67,43 @@ class Hand:
         """Wrist to middle knuckle. Doesn't change when the fingers curl."""
         return float(np.linalg.norm(self.points[9] - self.points[0])) + 1e-6
 
+    @property
+    def joints(self):
+        # the 3D joints still read right when the hand points at the camera
+        return self.points if self.world is None else self.world
+
+    def reach(self):
+        """Fingertip distance over middle joint distance, seen from the wrist.
+
+        About 0.7 for a curled finger and 1.25 or more for a straight one.
+        """
+        d = np.linalg.norm(self.joints - self.joints[WRIST], axis=1)
+        return np.array([d[tip] / max(d[tip - 2], 1e-6) for tip in TIPS[1:]])
+
     def extended(self):
-        """Which of index, middle, ring and pinky are straight."""
-        d = np.linalg.norm(self.points - self.points[WRIST], axis=1)
-        return [bool(d[tip] > d[tip - 2] * 1.08) for tip in TIPS[1:]]
+        return [bool(r > 1.08) for r in self.reach()]
+
+    @property
+    def grip(self):
+        """0 for an open hand, 1 for a fist."""
+        return float(np.clip((1.2 - self.reach().mean()) / 0.4, 0, 1))
+
+    @property
+    def pinch(self):
+        """Thumb to index distance, in hand sizes."""
+        j = self.joints
+        return float(np.linalg.norm(j[THUMB] - j[INDEX]) / (np.linalg.norm(j[9] - j[0]) + 1e-6))
+
+    def plane(self):
+        """2x2 matrix from palm coordinates to the image, squashed when the palm is tilted."""
+        if self.world is None:
+            return np.eye(2)
+        up = self.world[9] - self.world[0]
+        up = up / (np.linalg.norm(up) + 1e-9)
+        side = self.world[5] - self.world[17]
+        side = side - up * side.dot(up)
+        side = side / (np.linalg.norm(side) + 1e-9)
+        return np.array([[side[0], up[0]], [side[1], up[1]]])
 
     @property
     def gesture(self):
@@ -78,6 +112,8 @@ class Hand:
             return "fist"
         if fingers == [True, True, False, False]:
             return "peace"
+        if fingers == [True, False, False, True]:
+            return "rock"
         if all(fingers):
             return "open"
         return ""
@@ -93,7 +129,7 @@ class HandSmoother:
         min_cutoff = 8.0 * (0.06 ** smoothing)
         free = list(self.hands)
         current = []
-        for points, label, score in detections:
+        for points, label, score, *world in detections:
             match = min(free, key=lambda h: np.linalg.norm(h.filter.x[0] - points[0]), default=None)
             if match is not None and np.linalg.norm(match.filter.x[0] - points[0]) < 0.3:
                 free = [h for h in free if h is not match]
@@ -101,7 +137,7 @@ class HandSmoother:
                 flt(points, t, min_cutoff)
             else:
                 flt = OneEuro(points, t)
-            current.append(Hand(flt.x.copy(), label, score, t, flt))
+            current.append(Hand(flt.x.copy(), label, score, world[0] if world else None, t, flt))
         if len(current) < 2:
             held = [h for h in free if t - h.seen < HOLD]
             current += held[: 2 - len(current)]
@@ -183,12 +219,15 @@ class Tracker:
 
             scale = np.array([w / h, 1.0])
             detections = []
-            for marks, side in zip(found.hand_landmarks, found.handedness):
+            for marks, side, world in zip(
+                found.hand_landmarks, found.handedness, found.hand_world_landmarks
+            ):
                 points = np.array([(p.x, p.y) for p in marks]) * scale
                 label = side[0].category_name
                 if self.camera.mirror:
                     label = {"Left": "Right", "Right": "Left"}.get(label, label)
-                detections.append((points, label, side[0].score))
+                world = np.array([(p.x, p.y, p.z) for p in world])
+                detections.append((points, label, side[0].score, world))
 
             hands = smoother.update(detections, start, self.settings.smoothing)
             now = time.perf_counter()

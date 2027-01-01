@@ -1,3 +1,4 @@
+import random
 import time
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from .capture import Camera, list_cameras, pick_default
 from .recorder import Recorder, save_snapshot
 from .renderer import REWIND, SLIT_SCAN, Renderer
 from .tracking import Tracker
+from .virtualcam import DEVICE, FPS, SIZE, VirtualCamera
 
 TITLE = "Hand Portal"
 ICON = Path(__file__).parent / "assets" / "icon.png"
@@ -29,6 +31,7 @@ class App:
         self.camera = Camera()
         self.tracker = Tracker(self.camera, self.settings)
         self.recorder = Recorder()
+        self.virtual = VirtualCamera()
         self.panel = ui.Panel(self.settings, self.scale)
         self.cameras = []
 
@@ -36,6 +39,8 @@ class App:
         self.hole = scene.BlackHole()
         self.sparks = scene.Sparks()
         self.lightning = scene.Lightning()
+        self.painting = scene.LightPainting()
+        self.circles = scene.Circles()
         self.trigger = scene.GestureTrigger()
 
         self.hands = []
@@ -94,7 +99,24 @@ class App:
         if self.settings.camera not in names:
             self.settings.camera = pick_default(self.cameras)
 
+    def set_virtual(self, on):
+        self.virtual.stop()
+        self.settings.virtual_camera = on and self.virtual.start()
+
+    def shuffle(self):
+        s = self.settings
+        s.fill = random.randrange(len(config.FILLS))
+        s.hole_color = random.randrange(len(config.DISK_COLORS))
+        s.detail = random.random()
+        s.speed = random.uniform(0.2, 1.4)
+        s.hole_tilt = random.uniform(5, 50)
+        s.hole_spin = random.choice((-1, 1)) * random.uniform(0.6, 2.2)
+        self.notify(f"{config.FILLS[s.fill]}, {config.DISK_COLORS[s.hole_color]}", 1.2)
+
     def open_camera(self):
+        if self.virtual.active and self.settings.camera == DEVICE:
+            # its own output as input would be a feedback loop
+            self.set_virtual(False)
         self.camera.open(self.settings.camera, self.settings.frame_size(), self.video)
 
     def set_fill(self, index):
@@ -117,6 +139,13 @@ class App:
             s.portal = not s.portal
         elif key == glfw.KEY_M:
             s.mirror = not s.mirror
+        elif key == glfw.KEY_V:
+            self.set_virtual(not self.virtual.active)
+            self.notify(self.virtual.error or f"Virtual camera {'on' if self.virtual.active else 'off'}")
+        elif key == glfw.KEY_X:
+            self.shuffle()
+        elif key == glfw.KEY_C:
+            self.painting.clear()
         elif key == glfw.KEY_H:
             self.show_panel = not self.show_panel
         elif key == glfw.KEY_S:
@@ -162,6 +191,12 @@ class App:
                 self.open_camera()
             elif event == "refresh":
                 self.refresh_cameras()
+            elif event == "virtual":
+                self.set_virtual(self.settings.virtual_camera)
+            elif event == "shuffle":
+                self.shuffle()
+            elif event == "clear":
+                self.painting.clear()
             elif event == "snapshot":
                 self.snapshot()
             elif event == "record":
@@ -204,7 +239,7 @@ class App:
 
         if s.gestures:
             gesture = self.trigger.update(self.hands, now)
-            if gesture == "fist":
+            if gesture == "rock":
                 self.toggle_hole()
             elif gesture == "peace":
                 self.set_fill(s.fill + 1)
@@ -215,6 +250,10 @@ class App:
                 self.toggle_recording()
             if self.recorder.due():
                 self.recorder.add(self.renderer.read_output())
+            if self.virtual.due():
+                image = self.renderer.read_canvas(SIZE, s.mirror and s.virtual_unmirror)
+                if image is not None:
+                    self.virtual.send(image)
         self.draw_window(now)
 
     def draw_scene(self, dt):
@@ -224,8 +263,10 @@ class App:
         glow = [self.sparks.update(hands, s.sparks, self.hole if self.hole.visible else None, dt)]
         if s.lightning:
             glow.append(self.lightning.update(hands, dt))
+        glow.append(self.painting.update(hands, s.painting, dt))
+        circles = self.circles.update(hands, s.circles, dt)
         overlay = scene.tracking_overlay(hands) if s.show_tracking else scene.EMPTY
-        self.renderer.render(s, self.portal, self.hole, glow, overlay, self.clock)
+        self.renderer.render(s, self.portal, self.hole, circles, glow, overlay, self.clock)
         if self.hole.visible:
             self.renderer.balance()
 
@@ -259,13 +300,18 @@ class App:
         try:
             if not self.video:
                 self.refresh_cameras()
+            if self.settings.virtual_camera:
+                self.set_virtual(True)
             self.open_camera()
             self.tracker.start()
             while not glfw.window_should_close(self.window):
                 glfw.poll_events()
-                if glfw.get_window_attrib(self.window, glfw.ICONIFIED) and not self.recorder.active:
-                    glfw.wait_events_timeout(0.2)
-                    continue
+                if glfw.get_window_attrib(self.window, glfw.ICONIFIED):
+                    if not self.recorder.active and not self.virtual.active:
+                        glfw.wait_events_timeout(0.2)
+                        continue
+                    # a minimised window has no vsync to slow it down
+                    time.sleep(0.5 / FPS)
                 self.step()
                 glfw.swap_buffers(self.window)
         finally:
@@ -273,6 +319,7 @@ class App:
 
     def close(self):
         self.recorder.stop()
+        self.virtual.stop()
         self.tracker.stop()
         self.camera.close()
         if self.persist:

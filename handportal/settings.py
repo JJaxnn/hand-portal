@@ -24,6 +24,10 @@ class Settings:
     camera: str = ""
     resolution: str = "1280x720"
     mirror: bool = True
+    room_light: float = 1.0
+
+    virtual_camera: bool = False
+    virtual_unmirror: bool = True
 
     show_tracking: bool = True
     show_labels: bool = True
@@ -45,9 +49,12 @@ class Settings:
     hole_tilt: float = 14.0
     hole_brightness: float = 1.0
     hole_color: int = 0
+    hole_warp: float = 0.08
 
     lightning: bool = False
     sparks: bool = False
+    circles: bool = False
+    painting: bool = False
     bloom: float = 0.5
     gestures: bool = False
 

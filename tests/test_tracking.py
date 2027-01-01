@@ -1,7 +1,16 @@
 import numpy as np
 import pytest
 
-from handportal.scene import GestureTrigger, Sparks, portal_polygon, tracking_overlay
+from handportal.scene import (
+    BlackHole,
+    Circles,
+    GestureTrigger,
+    LightPainting,
+    Sparks,
+    portal_polygon,
+    tracking_overlay,
+)
+from handportal.settings import Settings
 from handportal.tracking import INDEX, THUMB, TIPS, Hand, HandSmoother
 
 
@@ -26,7 +35,7 @@ def hand(label="Left", **kw):
 
 @pytest.mark.parametrize(
     "fingers, expected",
-    [((1, 1, 1, 1), "open"), ((0, 0, 0, 0), "fist"), ((1, 1, 0, 0), "peace"), ((1, 0, 0, 0), "")],
+    [((1, 1, 1, 1), "open"), ((0, 0, 0, 0), "fist"), ((1, 1, 0, 0), "peace"), ((1, 0, 0, 1), "rock"), ((1, 0, 0, 0), "")],
 )
 def test_gestures(fingers, expected):
     assert hand(fingers=fingers).gesture == expected
@@ -84,12 +93,12 @@ def test_smoother_bridges_short_dropouts_only():
 
 
 def test_trigger_fires_once_per_hold():
-    trigger, fist = GestureTrigger(hold=0.5), [hand(fingers=(0, 0, 0, 0))]
-    fired = [trigger.update(fist, t / 10) for t in range(20)]
-    assert fired.count("fist") == 1
+    trigger, rock = GestureTrigger(hold=0.5), [hand(fingers=(1, 0, 0, 1))]
+    fired = [trigger.update(rock, t / 10) for t in range(20)]
+    assert fired.count("rock") == 1
     trigger.update([hand()], 2.1)
-    fired = [trigger.update(fist, 2.2 + t / 10) for t in range(10)]
-    assert fired.count("fist") == 1
+    fired = [trigger.update(rock, 2.2 + t / 10) for t in range(10)]
+    assert fired.count("rock") == 1
 
 
 def test_overlay_covers_every_joint():
@@ -106,3 +115,83 @@ def test_sparks_expire():
         rows = sparks.update([], False, None, 0.1)
     assert len(rows) == 0
     assert len(TIPS) == 5
+
+
+FIST = (0, 0, 0, 0)
+
+
+def run_hole(hole, hands, seconds, settings=None):
+    settings = settings or Settings(hole=True)
+    released = 0
+    for _ in range(round(seconds * 60)):
+        hole.update(hands, settings, 16 / 9, 1 / 60)
+        released += hole.released
+    return released
+
+
+def test_grip():
+    assert hand().grip < 0.1
+    assert hand(fingers=FIST).grip > 0.65
+
+
+def test_closing_hands_squeezes_and_freezes_the_hole():
+    hole = BlackHole()
+    run_hole(hole, [hand(x=0.5), hand("Right", x=1.2)], 2)
+    size = hole.radius
+    run_hole(hole, [hand(x=0.5, fingers=FIST), hand("Right", x=1.2, fingers=FIST)], 1)
+    assert hole.held and hole.radius < size * 0.4
+    pos, phase = hole.pos.copy(), hole.phase
+    run_hole(hole, [hand(x=0.2, fingers=FIST), hand("Right", x=0.9, fingers=FIST)], 0.5)
+    np.testing.assert_allclose(hole.pos, pos, atol=1e-3)
+    assert abs(hole.phase - phase) < 0.01
+
+
+def test_opening_hands_sets_it_off_once():
+    hole = BlackHole()
+    opened = [hand(x=0.5), hand("Right", x=1.2)]
+    assert run_hole(hole, opened, 2) == 0
+    settled = hole.radius
+    run_hole(hole, [hand(x=0.5, fingers=FIST)], 1)
+    assert run_hole(hole, opened, 0.3) == 1
+    assert hole.burst > 0.4
+    run_hole(hole, opened, 0.2)
+    assert hole.radius > settled
+    assert run_hole(hole, opened, 4) == 0
+    assert hole.radius == pytest.approx(settled, rel=0.05)
+
+
+def test_one_open_hand_is_enough_to_keep_it_going():
+    hole = BlackHole()
+    run_hole(hole, [hand(x=0.5), hand("Right", x=1.2, fingers=FIST)], 1)
+    assert not hole.held
+
+
+def test_losing_a_fist_lets_go_quietly():
+    hole = BlackHole()
+    run_hole(hole, [hand(fingers=FIST)], 1)
+    assert run_hole(hole, [], 1) == 0 and hole.held
+    assert run_hole(hole, [], 1) == 0 and not hole.held
+
+
+def test_painting_draws_while_pinching_and_fades():
+    painting = LightPainting()
+    pinched = []
+    for i in range(10):
+        h = hand(x=0.5 + i * 0.02)
+        h.points[THUMB] = h.points[INDEX] + 0.005
+        pinched.append(h)
+    for h in pinched:
+        rows = painting.update([h], True, 1 / 30)
+    assert len(rows) == 2 * 9
+    assert len(painting.update([hand()], True, 1 / 30)) == 2 * 9
+    assert len(painting.update([], True, LightPainting.LIFE)) == 0
+
+
+def test_circles_open_on_palms_and_close_on_fists():
+    circles = Circles()
+    for _ in range(60):
+        shown = circles.update([hand()], True, 1 / 60)
+    assert len(shown) == 1 and shown[0]["open"] > 0.9
+    for _ in range(90):
+        shown = circles.update([hand(fingers=FIST)], True, 1 / 60)
+    assert shown == []
